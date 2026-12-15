@@ -71,6 +71,19 @@ private func withTmpFiles(_ files: [String: String], fn: (URL) throws -> Void) t
 }
 
 final class CommandLineTests: XCTestCase {
+    func testUTF8PolynomialIsUnchanged() {
+        for n in 0 ... 45 {
+            for chunk in ["a", "\u{0}", "é", "e\u{301}", "🧑🏽‍💻", "\r\n", "汉字"] {
+                let text = String(repeating: chunk, count: n)
+                var old: UInt64 = 5381
+                for byte in text.utf8 {
+                    old = 127 &* (old & 0x00FF_FFFF_FFFF_FFFF) &+ UInt64(byte)
+                }
+                XCTAssertEqual(computeHash(text), "\(text.utf8.count)\(old)")
+            }
+        }
+    }
+
     // MARK: stdin
 
     func testStdin() {

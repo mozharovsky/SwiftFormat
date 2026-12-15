@@ -144,6 +144,7 @@ public func enumerateFiles(withInputURLs inputURLs: [URL],
     ]
 
     let group = DispatchGroup()
+    let configurations = ConfigurationFiles()
     var completionBlocks = [() throws -> Void]()
     let completionQueue = DispatchQueue(label: "swiftformat.enumeration")
     func onComplete(_ block: @escaping () throws -> Void) {
@@ -205,10 +206,12 @@ public func enumerateFiles(withInputURLs inputURLs: [URL],
 
     func enumerate(inputURL: URL,
                    outputURL: URL?,
-                   options: Options)
+                   options: Options,
+                   resolved: URLResourceValues? = nil)
     {
         assert(options.formatOptions != nil)
-        guard let (inputURL, resourceValues, options) = resolveInputURL(inputURL, options: options) else {
+        let known = resolved.map { (inputURL, $0, options) }
+        guard let (inputURL, resourceValues, options) = known ?? resolveInputURL(inputURL, options: options) else {
             return
         }
         assert(options.formatOptions != nil)
@@ -230,7 +233,7 @@ public func enumerateFiles(withInputURLs inputURLs: [URL],
         } else if resourceValues.isDirectory == true {
             var tempOptions = options
             do {
-                try processDirectory(inputURL, with: &tempOptions, logger: logger)
+                try processDirectory(inputURL, with: &tempOptions, logger: logger, files: configurations)
             } catch {
                 onComplete { throw error }
                 return
@@ -257,13 +260,9 @@ public func enumerateFiles(withInputURLs inputURLs: [URL],
 
     for inputURL in inputURLs {
         queue.async(group: group) {
-            var options = baseOptions
             var inputURL = inputURL
-            if options.formatOptions == nil {
-                options.formatOptions = .default
-            }
             do {
-                try gatherOptions(&options, for: inputURL, with: logger)
+                let options = try configurations.options(for: inputURL, base: baseOptions, logger: logger)
                 guard let (resolvedURL, resourceValues, _) = resolveInputURL(inputURL, options: options) else {
                     return
                 }
@@ -274,11 +273,11 @@ public func enumerateFiles(withInputURLs inputURLs: [URL],
                 {
                     throw FormatError.options("Unsupported file type: \(inputURL.path)")
                 }
+                enumerate(inputURL: inputURL, outputURL: outputURL, options: options, resolved: resourceValues)
             } catch {
                 onComplete { throw error }
                 return
             }
-            enumerate(inputURL: inputURL, outputURL: outputURL, options: options)
         }
     }
     group.wait()
@@ -331,22 +330,44 @@ func collectFileInfo(inputURL: URL, options: Options, resourceValues: URLResourc
 }
 
 /// Process configuration in all directories in specified path.
-func gatherOptions(_ options: inout Options, for inputURL: URL, with logger: Logger?) throws {
+func gatherOptions(_ options: inout Options, for inputURL: URL, with logger: Logger?,
+                   files: ConfigurationFiles = ConfigurationFiles()) throws
+{
     var directory = URL(fileURLWithPath: inputURL.pathComponents[0]).standardized
     for part in inputURL.pathComponents.dropFirst().dropLast() {
         directory.appendPathComponent(part)
         if options.shouldSkipFile(directory) {
             return
         }
-        try processDirectory(directory, with: &options, logger: logger)
+        try processDirectory(directory, with: &options, logger: logger, files: files)
     }
 }
 
-/// Process configuration files in specified directory.
-private var configCache = [URL: [[String: String]]]()
-private let configQueue = DispatchQueue(label: "swiftformat.config", qos: .userInteractive)
-private func processDirectory(_ inputURL: URL, with options: inout Options, logger: Logger?) throws {
-    if let args = configQueue.sync(execute: { configCache[inputURL] }) {
+/// Keep the parsed configuration for a single enumeration. The next invocation can
+/// see a new file, a different Swift version, or different explicit configuration URLs.
+final class ConfigurationFiles {
+    private let lock = NSLock()
+    private var siblings = [URL: Options]()
+    fileprivate var entries = [URL: [[String: String]]]()
+    fileprivate let queue = DispatchQueue(label: "swiftformat.config", qos: .userInteractive)
+
+    fileprivate func options(for input: URL, base: Options, logger: Logger?) throws -> Options {
+        let parent = input.deletingLastPathComponent()
+        lock.lock()
+        defer { lock.unlock() }
+        if let options = siblings[parent] { return options }
+        var options = base
+        if options.formatOptions == nil { options.formatOptions = .default }
+        try gatherOptions(&options, for: input, with: logger, files: self)
+        siblings[parent] = options
+        return options
+    }
+}
+
+private func processDirectory(_ inputURL: URL, with options: inout Options, logger: Logger?,
+                              files: ConfigurationFiles) throws
+{
+    if let args = files.queue.sync(execute: { files.entries[inputURL] }) {
         try options.addArguments(args, in: inputURL.path)
         return
     }
@@ -389,8 +410,8 @@ private func processDirectory(_ inputURL: URL, with options: inout Options, logg
             logger?("Unrecognized swift version string '\(versionString)' in \(versionFile.path)")
         }
     }
-    configQueue.async {
-        configCache[inputURL] = args
+    files.queue.sync {
+        files.entries[inputURL] = args
     }
     assert(options.formatOptions != nil)
     try options.addArguments(args, in: inputURL.standardizedFileURL.path)
@@ -523,6 +544,43 @@ public func sourceCode(for tokens: [Token]?) -> String {
     (tokens ?? []).map(\.string).joined()
 }
 
+/// Tracks the deadline of each rule in one serial pass.
+private final class RuleDeadline {
+    private let lock = NSLock()
+    private var current: String?
+    private var deadline = DispatchTime.distantFuture
+    private var expired: String?
+
+    func start(_ name: String?, timeout: TimeInterval) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if DispatchTime.now() >= deadline { expired = current }
+        guard expired == nil else { return false }
+        current = name
+        deadline = name == nil ? .distantFuture : .now() + timeout
+        return true
+    }
+
+    func wait(for group: DispatchGroup) throws {
+        while true {
+            lock.lock()
+            let now = DispatchTime.now()
+            if now >= deadline { expired = current }
+            let failure = expired
+            let limit = deadline
+            lock.unlock()
+            if let failure { throw FormatError.writing("\(failure) rule timed out") }
+            if group.wait(timeout: limit) == .success {
+                lock.lock()
+                let error = expired
+                lock.unlock()
+                if let error { throw FormatError.writing("\(error) rule timed out") }
+                return
+            }
+        }
+    }
+}
+
 /// Apply specified rules to a token array and optionally capture list of changes
 public func applyRules(
     _ originalRules: [FormatRule],
@@ -614,13 +672,17 @@ public func applyRules(
     for iteration in 0 ..< maxIterations {
         let formatter = Formatter(tokens, options: options,
                                   trackChanges: trackChanges, range: range)
-        for rule in rules {
-            queue.async(group: group) {
-                rule.apply(with: formatter)
+        if let first = rules.first {
+            let progress = RuleDeadline()
+            _ = progress.start(first.name, timeout: timeout)
+            queue.async(group: group) { [rules] in
+                for (i, rule) in rules.enumerated() {
+                    rule.apply(with: formatter)
+                    let next = i + 1 < rules.count ? rules[i + 1].name : nil
+                    if !progress.start(next, timeout: timeout) { return }
+                }
             }
-            guard group.wait(timeout: .now() + timeout) != .timedOut else {
-                throw FormatError.writing("\(rule.name) rule timed out")
-            }
+            try progress.wait(for: group)
         }
 
         // Abort if there are fatal errors

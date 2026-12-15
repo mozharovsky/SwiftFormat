@@ -17,9 +17,8 @@ public extension FormatRule {
     ) { formatter in
         formatter.forEachToken { i, token in
             // `if let foo` conditions were added in Swift 5.7 (SE-0345)
-            if formatter.options.swiftVersion >= "5.7",
-
-               [.keyword("let"), .keyword("var")].contains(token),
+            if token == .keyword("let") || token == .keyword("var"),
+               formatter.options.swiftVersion >= "5.7",
                formatter.isConditionalStatement(at: i),
 
                let identiferIndex = formatter.index(of: .nonSpaceOrCommentOrLinebreak, after: i),

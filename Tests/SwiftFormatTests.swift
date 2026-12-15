@@ -33,6 +33,40 @@ import XCTest
 @testable import SwiftFormat
 
 final class SwiftFormatTests: XCTestCase {
+    func testSlowRuleTimesOut() {
+        let slow = FormatRule(help: "Test the deadline.") { _ in
+            Thread.sleep(forTimeInterval: 0.3)
+        } examples: { nil }
+        XCTAssertThrowsError(try applyRules([slow], to: tokenize("let a = 1\n"),
+                                            with: FormatOptions(timeout: 0.02), trackChanges: true, range: nil))
+        { error in
+            XCTAssertTrue(String(describing: error).contains("rule timed out"))
+        }
+    }
+
+    func testTimeoutRenewsForEachRule() throws {
+        let steps = (0 ..< 5).map { _ in
+            FormatRule(help: "Test deadline renewal.") { _ in
+                Thread.sleep(forTimeInterval: 0.04)
+            } examples: { nil }
+        }
+        let input = tokenize("let a = 1\n")
+        let result = try applyRules(steps, to: input, with: FormatOptions(timeout: 0.14), trackChanges: true, range: nil)
+        XCTAssertEqual(input, result.tokens)
+    }
+
+    func testVersionChangesInOneProcess() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for version in ["5.8", "6.0", "5.9"] {
+            try Data(version.utf8).write(to: folder.appendingPathComponent(".swift-version"))
+            var options = Options(fileOptions: .default, formatOptions: .default, configURLs: [])
+            try gatherOptions(&options, for: folder.appendingPathComponent("Input.swift"), with: nil)
+            XCTAssertEqual(options.formatOptions?.swiftVersion.rawValue, version)
+        }
+    }
+
     // MARK: enumerateFiles
 
     func testInputFileMatchesOutputFileForNilOutput() {

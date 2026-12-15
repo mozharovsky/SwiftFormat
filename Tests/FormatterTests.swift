@@ -33,6 +33,19 @@ import SwiftFormat
 import XCTest
 
 final class FormatterTests: XCTestCase {
+    func testNestedScopeLookupAfterMutations() {
+        let input = String(repeating: "func foo() {\n    let x = [0, 1, 2]\n    // note\n    let y = f(x)\n}\n", count: 28)
+        let fmt = Formatter(tokenize(input))
+        for round in 0 ..< 5 {
+            for i in fmt.tokens.indices {
+                let wanted = fmt.lastIndex(in: 0 ..< i, where: { $0.isStartOfScope })
+                XCTAssertEqual(fmt.index(of: .startOfScope, before: i), wanted)
+            }
+            if round % 2 == 0 { fmt.insert(.space(" "), at: 7) }
+            else { fmt.removeToken(at: 7) }
+        }
+    }
+
     func testRemoveCurrentTokenWhileEnumerating() {
         let input: [Token] = [
             .identifier("foo"),

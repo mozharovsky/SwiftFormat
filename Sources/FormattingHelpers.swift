@@ -928,6 +928,18 @@ extension Formatter {
 
         var i = index
         let endIndex = endOfLine(at: index)
+        // Leave asset literals to the original width calculation.
+        var width = lineLength
+        for j in index ..< endIndex {
+            let token = tokens[j]
+            if token == .keyword("#colorLiteral") || token == .keyword("#imageLiteral") {
+                width = .max
+                break
+            }
+            width += tokenLength(token)
+            if width > maxWidth { break }
+        }
+        guard width > maxWidth else { return nil }
         while i < endIndex {
             var token = tokens[i]
             switch token {
@@ -1079,6 +1091,7 @@ extension Formatter {
     /// Returns true if the token at the specified index is inside a single-line string literal (including inside an interpolation),
     /// which should never be wrapped, or in any string literal when string interpolation wrapping is disabled.
     func isInStringLiteralWithWrappingDisabled(at i: Int) -> Bool {
+        if isOutsideLiteral(at: i) { return false }
         var i = i
         while let startOfScope = startOfScope(at: i) {
             i = startOfScope
@@ -2996,6 +3009,7 @@ extension Formatter {
     /// Ensures that the given range doesn't end with a trailing blank line
     /// by removing any trailing blank lines.
     func removeLeadingBlankLinesIfPresent(in range: ClosedRange<Int>) {
+        guard tokens[range].numberOfLeadingLinebreaks() > 1 else { return }
         let range = range.autoUpdating(in: self)
         while tokens[range].numberOfLeadingLinebreaks() > 1 {
             guard let firstNewlineIndex = index(of: .linebreak, in: Range(range.range)) else { break }

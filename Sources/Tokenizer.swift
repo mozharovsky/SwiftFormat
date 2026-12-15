@@ -252,6 +252,21 @@ public extension Token {
 
     /// Returns the width (in characters) of the token
     func columnWidth(tabWidth: Int) -> Int {
+        if case .linebreak = self { return 0 }
+        let value = string
+        let tabbed: Bool
+        switch self {
+        case .space, .stringBody, .commentBody: tabbed = tabWidth > 1
+        default: tabbed = false
+        }
+        if let width = value.utf8.withContiguousStorageIfAvailable({ bytes -> Int in
+            var result = bytes.count
+            for byte in bytes {
+                if byte >= 128 || byte == 13 { return -1 }
+                if byte == 9, tabbed { result += tabWidth - 1 }
+            }
+            return result
+        }), width >= 0 { return width }
         switch self {
         case let .space(string), let .stringBody(string), let .commentBody(string):
             guard tabWidth > 1 else {
@@ -500,6 +515,8 @@ public extension Token {
                 return false
             }
             switch opening {
+            case "\"", "\"\"\"", "/":
+                return closing == opening
             case "(":
                 return closing == ")"
             case "[":

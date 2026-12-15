@@ -18,10 +18,11 @@ public extension FormatRule {
         options: ["sorted-patterns"],
         sharedOptions: ["linebreaks", "organize-types", "struct-threshold", "class-threshold", "enum-threshold", "extension-threshold"]
     ) { formatter in
+        let typeKeywords = Array(Token.swiftTypeKeywords)
         formatter.forEachToken(
             where: {
                 $0.isCommentBody && $0.string.contains("swiftformat:sort")
-                    || $0.isDeclarationTypeKeyword(including: Array(Token.swiftTypeKeywords))
+                    || $0.isDeclarationTypeKeyword(including: typeKeywords)
             }
         ) { index, token in
             let rangeToSort: ClosedRange<Int>

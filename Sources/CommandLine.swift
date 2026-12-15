@@ -1014,11 +1014,25 @@ func inferOptions(from inputURLs: [URL], options: FileOptions) -> (Int, FormatOp
 }
 
 func computeHash(_ source: String) -> String {
-    var count = 0
-    var hash: UInt64 = 5381
-    for byte in source.utf8 {
-        count += 1
-        hash = 127 &* (hash & 0x00FF_FFFF_FFFF_FFFF) &+ UInt64(byte)
+    // Foundation strings can otherwise bridge through UTF-16 for each byte.
+    var native = source
+    let (count, hash) = native.withUTF8 { bytes -> (Int, UInt64) in
+        var result: UInt64 = 5381
+        var i = 0
+        // Combine four steps of the same polynomial. High bits cannot affect the low
+        // 56 bits. Leave the last byte to the original recurrence for the final mask.
+        let square: UInt64 = 127 * 127
+        while i + 4 < bytes.count {
+            let first = UInt64(bytes[i]) &* 127 &+ UInt64(bytes[i + 1])
+            let last = UInt64(bytes[i + 2]) &* 127 &+ UInt64(bytes[i + 3])
+            result = ((result &* square) &+ first) &* square &+ last
+            i += 4
+        }
+        while i < bytes.count {
+            result = 127 &* (result & 0x00FF_FFFF_FFFF_FFFF) &+ UInt64(bytes[i])
+            i += 1
+        }
+        return (bytes.count, result)
     }
     return "\(count)\(hash)"
 }
@@ -1090,6 +1104,7 @@ func processInput(_ inputURLs: [URL],
         }
         cache = cache ?? [:]
     }
+    let originalCache = cache
     // Logging skipped files
     var outputFlags: OutputFlags = (0, 0, 0, 0)
     let skippedHandler: FileEnumerationHandler? = verbose ? { inputURL, _, _ in
@@ -1101,8 +1116,10 @@ func processInput(_ inputURLs: [URL],
     }
     // Swift version
     var shownWarnings = Set<String>()
+    var checkedSettings = Set<URL>()
     var showedConfigurationWarnings = false
-    func showConfigurationWarnings(_ options: Options) {
+    func showConfigurationWarnings(_ options: Options, _ group: URL?) {
+        if let group, !checkedSettings.insert(group).inserted { return }
         let arguments = argumentsFor(options, excludingDefaults: true)
         let warnings = warningsForArguments(arguments, ignoreUnusedOptions: true)
         for warning in warnings where !shownWarnings.contains(warning) {
@@ -1121,6 +1138,41 @@ func processInput(_ inputURLs: [URL],
         }
         showedConfigurationWarnings = true
     }
+    // File metadata varies even for siblings with identical options.
+    let settingsLock = NSLock()
+    var prepared = [URL: (Options, String, String)]()
+    let rangeKey = lineRange.map { "\($0.lowerBound),\($0.upperBound);" } ?? ""
+    func settings(_ initial: Options, at url: URL, group: URL?) throws -> (Options, String) {
+        var options = initial
+        let info = initial.formatOptions?.fileInfo
+        var head = "", tail = ""
+        if let group {
+            settingsLock.lock()
+            if let saved = prepared[group] {
+                settingsLock.unlock()
+                (options, head, tail) = saved
+                if let info { options.formatOptions?.fileInfo = info }
+            } else {
+                defer { settingsLock.unlock() }
+                try options.addArguments(overrides, in: "")
+                if cacheURL != nil {
+                    (head, tail) = (options.formatOptions ?? .default).cacheFragments
+                    tail += rangeKey + (options.rules ?? defaultRules).sorted().joined(separator: ",")
+                }
+                prepared[group] = (options, head, tail)
+            }
+        } else {
+            try options.addArguments(overrides, in: "")
+            try options.addFilterArguments(path: url.path)
+            guard cacheURL != nil else { return (options, "") }
+            let format = options.formatOptions ?? .default
+            let key = format.description + rangeKey + (options.rules ?? defaultRules).sorted().joined(separator: ",")
+            return (options, version + ";" + computeHash(key) + ";")
+        }
+        guard cacheURL != nil else { return (options, "") }
+        let key = head + FormatOptions.cacheField((options.formatOptions ?? .default).fileInfo) + tail
+        return (options, version + ";" + computeHash(key) + ";")
+    }
     // Format files
     var errors = enumerateFiles(
         withInputURLs: inputURLs,
@@ -1130,19 +1182,23 @@ func processInput(_ inputURLs: [URL],
         logger: { print($0, as: .info) },
         skipped: skippedHandler
     ) { inputURL, outputURL, options in
-        guard let input = try? String(contentsOf: inputURL) else {
+        let input: String
+        if let data = try? Data(contentsOf: inputURL), !data.starts(with: [0xEF, 0xBB, 0xBF]),
+           let source = data.withUnsafeBytes({ raw -> String? in
+               let bytes = raw.bindMemory(to: UInt8.self)
+               let value = String(decoding: bytes, as: UTF8.self)
+               return value.utf8.elementsEqual(bytes) && !bytes.contains(0) ? value : nil
+           })
+        {
+            input = source
+        } else if let decoded = try? String(contentsOf: inputURL) {
+            input = decoded
+        } else {
             throw FormatError.reading("Failed to read file \(inputURL.path)")
         }
-        // Override options
-        var options = options
-        try options.addArguments(overrides, in: "") // No need for directory as overrides are formatOptions only
-        try options.addFilterArguments(path: inputURL.path)
-        let formatOptions = options.formatOptions ?? .default
-        let range = lineRange.map { "\($0.lowerBound),\($0.upperBound);" } ?? ""
-        // Check cache
-        let rules = options.rules ?? defaultRules
-        let configHash = computeHash("\(formatOptions)\(range)\(rules.sorted().joined(separator: ","))")
-        let cachePrefix = "\(version);\(configHash);"
+        let group = options.filterOptions.isEmpty && options.fileOptions?.followSymlinks != true
+            ? inputURL.deletingLastPathComponent() : nil
+        let (options, cachePrefix) = try settings(options, at: inputURL, group: group)
         let cacheKey: String = {
             var path = inputURL.absoluteURL.path
             if let cacheDirectory {
@@ -1262,7 +1318,7 @@ func processInput(_ inputURLs: [URL],
                         outputFlags.filesChecked += 1
                         outputFlags.filesFailed += 1
                         outputFlags.filesWritten += 1
-                        showConfigurationWarnings(options)
+                        showConfigurationWarnings(options, group)
                     }
                 }
             } else if outputURL != inputURL, (try? String(contentsOf: outputURL)) != output {
@@ -1280,14 +1336,14 @@ func processInput(_ inputURLs: [URL],
                 return {
                     outputFlags.filesChecked += 1
                     cache?[cacheKey] = cacheValue
-                    showConfigurationWarnings(options)
+                    showConfigurationWarnings(options, group)
                 }
             }
             if dryrun {
                 return {
                     outputFlags.filesChecked += 1
                     outputFlags.filesFailed += 1
-                    showConfigurationWarnings(options)
+                    showConfigurationWarnings(options, group)
                 }
             } else {
                 if verbose {
@@ -1299,7 +1355,7 @@ func processInput(_ inputURLs: [URL],
                     outputFlags.filesFailed += 1
                     outputFlags.filesWritten += 1
                     cache?[cacheKey] = cacheValue
-                    showConfigurationWarnings(options)
+                    showConfigurationWarnings(options, group)
                 }
             }
         } catch {
@@ -1312,7 +1368,7 @@ func processInput(_ inputURLs: [URL],
             }
             return {
                 outputFlags.filesChecked += 1
-                showConfigurationWarnings(options)
+                showConfigurationWarnings(options, group)
                 switch error {
                 case let FormatError.parsing(message):
                     if let range = message.range(of: ". Valid options") ?? message.range(of: ". Did you mean") {
@@ -1349,7 +1405,7 @@ func processInput(_ inputURLs: [URL],
         }
     }
     // Save cache
-    if outputFlags.filesChecked > 0, let cache, let cacheURL, let cacheDirectory {
+    if outputFlags.filesChecked > 0, let cache, let cacheURL, let cacheDirectory, cache != originalCache {
         do {
             let data = try JSONEncoder().encode(cache)
             try data.write(to: cacheURL, options: .atomic)

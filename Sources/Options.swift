@@ -1137,6 +1137,27 @@ public struct FormatOptions: CustomStringConvertible {
         return options
     }
 
+    static func cacheField(_ value: Any) -> String {
+        let text: String
+        switch value {
+        case let array as [String]: text = array.joined(separator: ",")
+        case let set as Set<String>: text = set.sorted().joined(separator: ",")
+        default: text = String(describing: value)
+        }
+        return (text + ";").addingPercentEncoding(withAllowedCharacters: CharacterSet.newlines.inverted) ?? ""
+    }
+
+    var cacheFragments: (String, String) {
+        var head = "", tail = ""
+        var found = false
+        for field in Mirror(reflecting: self).children {
+            if field.label == "fileInfo" { found = true }
+            else if found { tail += Self.cacheField(field.value) }
+            else { head += Self.cacheField(field.value) }
+        }
+        return (head, tail)
+    }
+
     public var description: String {
         let allowedCharacters = CharacterSet.newlines.inverted
         return Mirror(reflecting: self).children.compactMap { child in

@@ -153,6 +153,7 @@ public extension Formatter {
 
     /// Returns the index of the ending token for the current scope
     func endOfScope(at index: Int) -> Int? {
+        if let end = indexedEnd(at: index) { return end }
         // TODO: should this return the closing `}` for `switch { ...` instead of nested `case`?
         var startIndex: Int
         guard var startToken = token(at: index) else { return nil }
@@ -305,6 +306,13 @@ extension Formatter {
 
     /// Returns the type of the containing scope at the specified index
     func scopeType(at index: Int) -> ScopeType? {
+        if let cached = scopeTypes[index] { return cached }
+        let result = classifyScope(at: index)
+        if let result, canMemoizeSyntax { scopeTypes[index] = result }
+        return result
+    }
+
+    private func classifyScope(at index: Int) -> ScopeType? {
         guard let token = token(at: index) else {
             return nil
         }
@@ -1559,7 +1567,7 @@ extension Formatter {
         }
 
         // Parse types with any of the following prefixes, along with any `@attribute`.
-        let typePrefixes = Set(["any", "some", "borrowing", "consuming", "sending", "repeat", "each", "~", "inout"])
+        let typePrefixes = ["any", "some", "borrowing", "consuming", "sending", "repeat", "each", "~", "inout"]
         if typePrefixes.contains(startToken.string) || startToken.isAttribute,
            let nextToken = index(of: .nonSpaceOrCommentOrLinebreak, after: startOfTypeIndex),
            let followingType = parseType(at: nextToken)
@@ -1569,9 +1577,10 @@ extension Formatter {
 
         // Otherwise this is just a single identifier
         if case let .identifier(name) = startToken, name != "init" {
-            let firstCharacter = name.drop { $0 == "_" || $0 == "`" }.first.flatMap(String.init) ?? ""
-            let isLowercaseIdentifier = firstCharacter.uppercased() != firstCharacter
-            guard !excludeLowercaseIdentifiers || !isLowercaseIdentifier else { return nil }
+            if excludeLowercaseIdentifiers {
+                let first = name.drop { $0 == "_" || $0 == "`" }.first.flatMap(String.init) ?? ""
+                guard first.uppercased() == first else { return nil }
+            }
 
             return TypeName(range: startOfTypeIndex ... startOfTypeIndex, formatter: self)
         }
@@ -1909,44 +1918,42 @@ extension Formatter {
 
     /// Parses the declarations in the given range.
     func parseDeclarations(in range: Range<Int>) -> [Declaration] {
-        // A temporary declaration value. We can't create a `DeclarationV2` directly
-        // within the `forEachToken` call, since `forEachToken` doesn't support reentrancy.
-        struct _Declaration {
-            let keyword: String
-            let keywordIndex: Int
-            let range: ClosedRange<Int>
-        }
+        var declarations = [Span]()
+        if let cached = declarationSpans[range] {
+            declarations = cached
+        } else {
+            var startOfDeclaration = range.lowerBound
+            let startOfScopeAtDeclaration = startOfScope(at: startOfDeclaration)
 
-        var declarations = [_Declaration]()
-        var startOfDeclaration = range.lowerBound
-        let startOfScopeAtDeclaration = startOfScope(at: startOfDeclaration)
+            forEachDeclarationToken(in: range) { index, token in
+                guard range.contains(index),
+                      index >= startOfDeclaration,
+                      token.isDeclarationTypeKeyword || token == .startOfScope("#if"),
+                      startOfScopeAtDeclaration == startOfScope(at: index)
+                else {
+                    return
+                }
 
-        forEachToken(onlyWhereEnabled: false) { index, token in
-            guard range.contains(index),
-                  index >= startOfDeclaration,
-                  token.isDeclarationTypeKeyword || token == .startOfScope("#if"),
-                  startOfScopeAtDeclaration == startOfScope(at: index)
-            else {
-                return
+                let keywordIndex = index
+                let declarationKeyword = declarationType(at: keywordIndex) ?? "#if"
+                let endOfDeclaration = self._endOfDeclarationInTypeBody(atDeclarationKeyword: keywordIndex)
+
+                let declarationRange = startOfDeclaration ... min(endOfDeclaration ?? .max, range.upperBound - 1)
+                startOfDeclaration = declarationRange.upperBound + 1
+
+                // If the current rule is disabled at this index, don't keep the declaration.
+                // This makes it easy for parseDeclarations-based rules to support directives
+                // like disable and disable:next.
+                if isEnabled {
+                    declarations.append((
+                        keyword: declarationKeyword,
+                        keywordIndex: keywordIndex,
+                        range: declarationRange
+                    ))
+                }
             }
 
-            let keywordIndex = index
-            let declarationKeyword = declarationType(at: keywordIndex) ?? "#if"
-            let endOfDeclaration = self._endOfDeclarationInTypeBody(atDeclarationKeyword: keywordIndex)
-
-            let declarationRange = startOfDeclaration ... min(endOfDeclaration ?? .max, range.upperBound - 1)
-            startOfDeclaration = declarationRange.upperBound + 1
-
-            // If the current rule is disabled at this index, don't keep the declaration.
-            // This makes it easy for parseDeclarations-based rules to support directives
-            // like disable and disable:next.
-            if isEnabled {
-                declarations.append(_Declaration(
-                    keyword: declarationKeyword,
-                    keywordIndex: keywordIndex,
-                    range: declarationRange
-                ))
-            }
+            if canMemoizeSyntax { declarationSpans[range] = declarations }
         }
 
         return declarations.map { declaration in
@@ -3631,20 +3638,16 @@ extension Token {
 
     /// All of the keywords defining top-level entity
     /// https://docs.swift.org/swift-book/ReferenceManual/Declarations.html#grammar_declaration
-    static var swiftTypeKeywords: Set<String> {
-        Set(["struct", "class", "actor", "protocol", "enum", "extension"])
-    }
+    static let swiftTypeKeywords: Set<String> = Set(["struct", "class", "actor", "protocol", "enum", "extension"])
 
     /// All of the keywords that map to individual Declaration grammars
     /// https://docs.swift.org/swift-book/ReferenceManual/Declarations.html#grammar_declaration
-    static var declarationTypeKeywords: Set<String> {
-        swiftTypeKeywords.union([
-            "import", "let", "var", "typealias", "func", "enum", "case",
-            "struct", "class", "actor", "protocol", "init", "deinit",
-            "extension", "subscript", "operator", "precedencegroup",
-            "associatedtype", "macro",
-        ])
-    }
+    static let declarationTypeKeywords: Set<String> = swiftTypeKeywords.union([
+        "import", "let", "var", "typealias", "func", "enum", "case",
+        "struct", "class", "actor", "protocol", "init", "deinit",
+        "extension", "subscript", "operator", "precedencegroup",
+        "associatedtype", "macro",
+    ])
 
     /// Whether or not this token "defines" the specific type of declaration
     ///  - A valid declaration will usually include exactly one of these keywords in its outermost scope.
@@ -3655,9 +3658,7 @@ extension Token {
             return false
         }
 
-        return Self.declarationTypeKeywords
-            .subtracting(keywordsToExclude)
-            .contains(keyword)
+        return Self.declarationTypeKeywords.contains(keyword) && !keywordsToExclude.contains(keyword)
     }
 
     /// Whether or not this token "defines" the specific type of declaration
@@ -3669,9 +3670,7 @@ extension Token {
             return false
         }
 
-        return Self.declarationTypeKeywords
-            .intersection(keywordsToInclude)
-            .contains(keyword)
+        return Self.declarationTypeKeywords.contains(keyword) && keywordsToInclude.contains(keyword)
     }
 
     /// Whether or not this token represents a potential modifier keyword.

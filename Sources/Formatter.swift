@@ -39,7 +39,7 @@ import Foundation
 /// transparently handles changes that affect the current token index.
 public final class Formatter: NSObject {
     private var enumerationIndex = -1
-    private var autoUpdatingReferences = [WeakAutoUpdatingReference]()
+    private var autoUpdatingReferences = [ObjectIdentifier: WeakAutoUpdatingReference]()
 
     /// Formatting range
     public var range: Range<Int>?
@@ -47,6 +47,7 @@ public final class Formatter: NSObject {
     /// Current rule, used for handling comment directives
     var currentRule: FormatRule? {
         didSet {
+            builds = 0
             disabled = false
             ruleDisabled = false
             if let options = tempOptions {
@@ -60,7 +61,124 @@ public final class Formatter: NSObject {
     public private(set) var options: FormatOptions
 
     /// The token array managed by the formatter (read-only)
-    public private(set) var tokens: [Token]
+    public private(set) var tokens: [Token] {
+        didSet {
+            parents = nil
+            ends = []
+            starts = []
+            newlineEffect = []
+            insideLiteral = nil
+            declarationSpans = [:]
+            scopeTypes = [:]
+        }
+    }
+
+    typealias Span = (keyword: String, keywordIndex: Int, range: ClosedRange<Int>)
+    var declarationSpans: [Range<Int>: [Span]] = [:]
+    var scopeTypes: [Int: ScopeType] = [:]
+    var canMemoizeSyntax: Bool { directives.isEmpty && range == nil && !ruleDisabled }
+    private var starts: [Int] = []
+    private var newlineEffect: [Int8] = []
+    private var insideLiteral: [Bool]?
+    private var literalBuilds = 0
+
+    /// Outside literals the wrapping rules need no search for an enclosing interpolation.
+    func isOutsideLiteral(at index: Int) -> Bool {
+        guard index >= 0, index < tokens.count, tokens.count >= 256 else { return false }
+        if insideLiteral == nil, literalBuilds < 3 {
+            literalBuilds += 1
+            var flags = [Bool]()
+            flags.reserveCapacity(tokens.count)
+            var depth = 0
+            for token in tokens {
+                flags.append(depth != 0)
+                switch token {
+                case .startOfScope where token.isStringDelimiter: depth += 1
+                case .endOfScope where token.isStringDelimiter: depth -= 1
+                case .error: return false
+                default: break
+                }
+                if depth < 0 { return false }
+            }
+            if depth == 0 { insideLiteral = flags }
+        }
+        return insideLiteral?[index] == false
+    }
+
+    private var parents: [Int]?
+    private var ends: [Int] = []
+
+    func forEachDeclarationToken(in part: Range<Int>, _ body: (Int, Token) -> Void) {
+        if directives.isEmpty, range == nil {
+            for i in part {
+                body(i, tokens[i])
+            }
+        } else {
+            forEachToken(onlyWhereEnabled: false, body)
+        }
+    }
+
+    func indexedEnd(at i: Int) -> Int? {
+        guard i >= 0, i < ends.count, ends[i] != -1 else { return nil }
+        return ends[i]
+    }
+
+    private var builds = 0
+
+    /// Index balanced regions. A case boundary or an unmatched delimiter ends the region.
+    /// A backward search across a region must also reproduce its first line break or comment.
+    private func buildParents() -> [Int] {
+        ends = Array(repeating: -1, count: tokens.count)
+        starts = Array(repeating: -1, count: tokens.count)
+        newlineEffect = Array(repeating: 0, count: tokens.count)
+        var values = [Int]()
+        values.reserveCapacity(tokens.count + 1)
+        var stack = [(start: Int, event: Int)]()
+        var events = [Int8]()
+        var outer = -1
+        for (i, token) in tokens.enumerated() {
+            values.append(stack.last?.start ?? outer)
+            switch token {
+            case .startOfScope(":"), .startOfScope("#!"), .endOfScope("case"), .endOfScope("default"):
+                stack.removeAll(keepingCapacity: true)
+                outer = -2
+            case let .startOfScope(symbol):
+                stack.append((i, events.count))
+                if symbol == "//" { events.append(-1) }
+            case .endOfScope:
+                guard let (start, event) = stack.popLast(), token.isEndOfScope(tokens[start]) else {
+                    stack.removeAll(keepingCapacity: true)
+                    outer = -2
+                    continue
+                }
+                ends[start] = i
+                starts[i] = start
+                if event < events.count { newlineEffect[i] = events[event] }
+            case .linebreak:
+                events.append(1)
+                if let top = stack.last, tokens[top.start] == .startOfScope("//") { stack.removeLast() }
+            default: break
+            }
+        }
+        values.append(stack.last?.start ?? outer)
+        return values
+    }
+
+    private func parent(before i: Int, from start: Int) -> Int? {
+        func scan() -> Int? {
+            guard i > start else { return nil }
+            return lastIndex(in: start ..< i, where: { $0.isStartOfScope })
+        }
+        guard tokens.count >= 512, i >= 0, i <= tokens.count else { return scan() }
+        if parents == nil, builds < 2 {
+            builds += 1
+            parents = buildParents()
+        }
+        guard let parents, i < parents.count, parents[i] != -2 else { return scan() }
+        let answer = parents[i] >= max(start, 0) ? parents[i] : nil
+        assert(answer == scan(), "Lookup mismatch at \(i)")
+        return answer
+    }
 
     /// Swiftformat directives found in the file
     private var directives: [Directive] = []
@@ -392,6 +510,7 @@ public extension Formatter {
         if trackChanges, token.string != tokens[index.index].string {
             trackChange(at: index.index, isMove: isMove)
         }
+        if token == tokens[index.index], token.string.utf8.elementsEqual(tokens[index.index].string.utf8) { return }
         tokens[index.index] = token
     }
 
@@ -612,6 +731,14 @@ public extension Formatter {
     internal func forEachToken(onlyWhereEnabled: Bool, _ body: (Int, Token) -> Void) {
         assert(enumerationIndex == -1, "forEachToken does not support re-entrancy")
         enumerationIndex = 0
+        if directives.isEmpty, range == nil {
+            while enumerationIndex < tokens.count {
+                if !onlyWhereEnabled || isEnabled { body(enumerationIndex, tokens[enumerationIndex]) }
+                enumerationIndex += 1
+            }
+            enumerationIndex = -1
+            return
+        }
         updateEnablement(at: 0)
         while enumerationIndex < tokens.count {
             let token = tokens[enumerationIndex]
@@ -661,7 +788,10 @@ public extension Formatter {
     func index(in range: CountableRange<Int>, where matches: (Token) -> Bool) -> Int? {
         let range = range.clamped(to: 0 ..< tokens.count)
         var scopeStack: [Token] = []
-        for i in range {
+        var cursor = range.lowerBound
+        while cursor < range.upperBound {
+            let i = cursor
+            cursor += 1
             let token = tokens[i]
             // TODO: find a better way to deal with this special case
             if token == .endOfScope("#endif") {
@@ -681,7 +811,11 @@ public extension Formatter {
             } else if token.isEndOfScope {
                 return nil
             } else if case .startOfScope = token {
-                scopeStack.append(token)
+                if i < ends.count, ends[i] >= 0 {
+                    cursor = ends[i] + 1
+                } else {
+                    scopeStack.append(token)
+                }
             }
         }
         return nil
@@ -738,7 +872,10 @@ public extension Formatter {
         let range = range.clamped(to: 0 ..< tokens.count)
         var linebreakEncountered = false
         var scopeStack: [Token] = []
-        for i in range.reversed() {
+        var cursor = range.upperBound
+        while cursor > range.lowerBound {
+            cursor -= 1
+            let i = cursor
             let token = tokens[i]
             switch token {
             case .startOfScope(":") where [.endOfScope("#endif"), .endOfScope("}")].contains(scopeStack.last):
@@ -762,7 +899,12 @@ public extension Formatter {
                     fallthrough
                 }
             case .endOfScope:
-                scopeStack.append(token)
+                if i < starts.count, starts[i] >= range.lowerBound {
+                    if newlineEffect[i] != 0 { linebreakEncountered = newlineEffect[i] > 0 }
+                    cursor = starts[i]
+                } else {
+                    scopeStack.append(token)
+                }
             default:
                 break
             }
@@ -788,12 +930,18 @@ public extension Formatter {
 
     /// Returns the index of the last token in the specified range of the specified type
     func lastIndex(of type: TokenType, in range: CountableRange<Int>, if matches: (Token) -> Bool = { _ in true }) -> Int? {
-        lastIndex(in: range, where: { $0.is(type) }).flatMap { matches(tokens[$0]) ? $0 : nil }
+        if case .startOfScope = type {
+            return parent(before: range.upperBound, from: range.lowerBound).flatMap { matches(tokens[$0]) ? $0 : nil }
+        }
+        return lastIndex(in: range, where: { $0.is(type) }).flatMap { matches(tokens[$0]) ? $0 : nil }
     }
 
     /// Returns the index of the previous token at the current scope of the specified type
     func index(of type: TokenType, before index: AnyIndex, if matches: (Token) -> Bool = { _ in true }) -> Int? {
-        self.index(before: index, where: { $0.is(type) }).flatMap { matches(tokens[$0]) ? $0 : nil }
+        if case .startOfScope = type {
+            return parent(before: index.index, from: 0).flatMap { matches(tokens[$0]) ? $0 : nil }
+        }
+        return self.index(before: index, where: { $0.is(type) }).flatMap { matches(tokens[$0]) ? $0 : nil }
     }
 
     /// Returns the previous token at the current scope that matches the block
@@ -926,12 +1074,12 @@ public extension Formatter {
     /// in this formatter. The registration is automatically cleared after the reference
     /// is deallocated.
     internal func registerAutoUpdatingReference(_ reference: AutoUpdatingReference) {
-        autoUpdatingReferences.append(WeakAutoUpdatingReference(reference: reference))
+        autoUpdatingReferences[ObjectIdentifier(reference)] = WeakAutoUpdatingReference(reference: reference)
     }
 
     /// Unregisters the given reference so it will no longer be notified of modifications.
     internal func unregisterAutoUpdatingReference(_ reference: AutoUpdatingReference) {
-        autoUpdatingReferences.removeAll(where: { $0.reference === reference })
+        autoUpdatingReferences.removeValue(forKey: ObjectIdentifier(reference))
     }
 }
 
@@ -1093,15 +1241,13 @@ extension Array {
     }
 }
 
-extension [WeakAutoUpdatingReference] {
-    /// Updates the `range` value of the index references in this array
+extension [ObjectIdentifier: WeakAutoUpdatingReference] {
+    /// Updates the `range` value of the live index references
     /// to account for the given addition or removal of tokens.
     mutating func updateRanges(at modifiedIndex: Int, delta: Int) {
-        for (tokenIndex, reference) in zip(indices, self).reversed() {
-            guard let reference = reference.reference else {
-                // If we encounter a reference that no longer exists
-                // (the weak reference is nil), clean up the entry.
-                remove(at: tokenIndex)
+        for (key, handle) in self {
+            guard let reference = handle.reference else {
+                removeValue(forKey: key)
                 continue
             }
 

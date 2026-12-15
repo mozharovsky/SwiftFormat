@@ -25,7 +25,7 @@ public extension FormatRule {
             let prevToken = formatter.token(at: prevIndex),
             formatter.isValidEndOfType(at: prevIndex),
             // Find and parse the type that comes before the .init call
-            let startOfTypeIndex = Array(0 ..< dotIndex).reversed().last(where: { typeIndex in
+            let startOfTypeIndex = (0 ..< dotIndex).first(where: { typeIndex in
                 guard let type = formatter.parseType(at: typeIndex) else { return false }
                 return (formatter.index(of: .nonSpaceOrCommentOrLinebreak, after: type.range.upperBound) == dotIndex
                     // Since `Foo.init` is potentially a valid type, the `.init` may be parsed as part of the type name
