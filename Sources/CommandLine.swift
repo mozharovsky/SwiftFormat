@@ -1013,6 +1013,16 @@ func inferOptions(from inputURLs: [URL], options: FileOptions) -> (Int, FormatOp
     return (filesParsed, inferFormatOptions(from: tokens), errors)
 }
 
+/// Keeps Foundation's encoding detection and gives the formatter contiguous UTF-8 storage.
+func readSourceFile(at url: URL) throws -> String {
+    let source = try String(contentsOf: url)
+    // A bridged string can convert each byte on demand during hashing and tokenization.
+    guard !source.isContiguousUTF8, let data = source.data(using: .utf8) else {
+        return source
+    }
+    return String(decoding: data, as: UTF8.self)
+}
+
 func computeHash(_ source: String) -> String {
     // Foundation strings can otherwise bridge through UTF-16 for each byte.
     var native = source
@@ -1182,18 +1192,7 @@ func processInput(_ inputURLs: [URL],
         logger: { print($0, as: .info) },
         skipped: skippedHandler
     ) { inputURL, outputURL, options in
-        let input: String
-        if let data = try? Data(contentsOf: inputURL), !data.starts(with: [0xEF, 0xBB, 0xBF]),
-           let source = data.withUnsafeBytes({ raw -> String? in
-               let bytes = raw.bindMemory(to: UInt8.self)
-               let value = String(decoding: bytes, as: UTF8.self)
-               return value.utf8.elementsEqual(bytes) && !bytes.contains(0) ? value : nil
-           })
-        {
-            input = source
-        } else if let decoded = try? String(contentsOf: inputURL) {
-            input = decoded
-        } else {
+        guard let input = try? readSourceFile(at: inputURL) else {
             throw FormatError.reading("Failed to read file \(inputURL.path)")
         }
         let group = options.filterOptions.isEmpty && options.fileOptions?.followSymlinks != true
